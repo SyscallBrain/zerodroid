@@ -51,8 +51,6 @@ sealed interface AppPhase {
  * Screens observe [state]; the turn keep-alive service holds it open in the background.
  */
 object ZeroDroidConnection {
-    private const val BACKGROUND_GRACE_MS = 60_000L
-
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
     private val _phase = MutableStateFlow<AppPhase>(AppPhase.Loading)
     val phase: StateFlow<AppPhase> = _phase.asStateFlow()
@@ -137,7 +135,6 @@ object ZeroDroidConnection {
     private var stateJob: Job? = null
     private var notifyJob: Job? = null
     private var reqJob: Job? = null
-    private var backgroundJob: Job? = null
     @Volatile private var foreground = false
     private val _foregroundState = MutableStateFlow(false)
     /** [isForeground] as a flow, for watchers that must react when the app leaves the screen. */
@@ -369,19 +366,12 @@ object ZeroDroidConnection {
     fun onForeground() {
         foreground = true
         _foregroundState.value = true
-        backgroundJob?.cancel()
         ensureStarted()
     }
 
     fun onBackground() {
         foreground = false
         _foregroundState.value = false
-        backgroundJob?.cancel()
-        backgroundJob = scope.launch {
-            delay(BACKGROUND_GRACE_MS)
-            while (holdForeground.value) holdForeground.first { !it }
-            if (!foreground) stopClient()
-        }
     }
 
     fun ensureStarted() {
