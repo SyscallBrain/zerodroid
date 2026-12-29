@@ -112,7 +112,9 @@ object ZeroDroidConnection {
     val signIn: StateFlow<SignInStatus> = _signIn.asStateFlow()
     private var expiryJob: Job? = null
     private val gate = SignInGate { System.currentTimeMillis() / 1000 }
-    private val refreshLock = Mutex()
+    private val reauthLock = Mutex()
+    /** Wall-clock ms when re-initialize or auth/refresh last succeeded; coalesces parallel AUTH_REQUIRED storms. */
+    @Volatile private var lastReauthSucceededAtMs = 0L
     /** Set when the daemon reports `auth/refresh` is unsupported or forbidden for this profile. */
     @Volatile private var refreshUnavailable = false
     /** The bearer the live client presents; replaced in place when an OIDC sign-in is renewed. */
@@ -209,6 +211,7 @@ object ZeroDroidConnection {
         vault.store(token)
         gate.onRenewed()
         refreshUnavailable = false
+        lastReauthSucceededAtMs = System.currentTimeMillis()
         identity = loadIdentity(profile)
         approvals.clear()
         elicitation.clear()
@@ -244,13 +247,16 @@ object ZeroDroidConnection {
         if (updated.daemonKey() != current.daemonKey()) runCatching { canvas.migrate(current.daemonKey(), updated.daemonKey()) }
         gate.onRenewed()
         refreshUnavailable = false
+        lastReauthSucceededAtMs = System.currentTimeMillis()
         currentToken = token.accessToken
         _phase.value = AppPhase.Paired(updated)
-        scheduleExpiry(updated)
         // A new certificate needs a new TLS handshake; otherwise renew on the open socket, because
         // closing it makes the daemon cancel running turns.
-        if (newCert == null && revalidateInPlace()) return
-        reconnectQuietly()
+        val revalidated = newCert == null && revalidateInPlace()
+        if (!revalidated) reconnectQuietly()
+        // Schedule after revalidateInPlace(): when called from expiryJob itself, cancelling the
+        // old job earlier would cancel this coroutine before revalidateInPlace() runs.
+        scheduleExpiry(updated)
     }
 
     /** `initialize` again on the live socket with [currentToken]; false when that was not possible. */
@@ -270,46 +276,77 @@ object ZeroDroidConnection {
 
     /** Spec §5.6: track the token clock; at expiry close the socket instead of letting it go quiet. */
     private fun scheduleExpiry(profile: DaemonProfile) {
-        expiryJob?.cancel()
+        val previous = expiryJob
         expiryJob = scope.launch {
             while (isActive) {
                 val now = System.currentTimeMillis() / 1000
                 val status = gate.status(profile)
                 _signIn.value = status
                 if (status == SignInStatus.Expired) {
-                    if (tryRefreshOidc(profile)) return@launch
-                    expire()
+                    val refreshed = reauthLock.withLock {
+                        if (tryRefreshOidcLocked(profile)) {
+                            lastReauthSucceededAtMs = System.currentTimeMillis()
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (refreshed) return@launch
+                    if (refreshUnavailable) {
+                        expire()
+                    } else {
+                        // Transient disconnect (e.g. Tailscale backoff): keep the client retrying;
+                        // RpcClient.onOpen will run pre-init auth/refresh as soon as the socket returns.
+                        log("conn", "OIDC auth/refresh deferred until reconnect")
+                    }
                     return@launch
                 }
                 val next = nextSignInCheck(profile, now) ?: return@launch
                 delay((next - now).coerceAtLeast(1) * 1000)
             }
         }
+        previous?.cancel()
     }
 
     /** An AUTH_REQUIRED from [from]: only the current client of an OIDC profile can expire the sign-in. */
-    private suspend fun onRefused(from: RpcClient?, atInitialize: Boolean) {
-        val profile = (_phase.value as? AppPhase.Paired)?.profile ?: return
-        when (gate.onAuthRequired(profile, fromCurrentClient = from != null && _client.value === from, atInitialize = atInitialize)) {
+    private suspend fun onRefused(from: RpcClient?, atInitialize: Boolean, failedAtMs: Long) = reauthLock.withLock {
+        val profile = (_phase.value as? AppPhase.Paired)?.profile ?: return@withLock
+        if (from == null || _client.value !== from) return@withLock
+        // Parallel RPCs (e.g. Home's 15 s poll) all fail together when revalidation_secs fires;
+        // once the first one re-initializes or refreshes, ignore the rest from the same wave.
+        if (failedAtMs <= lastReauthSucceededAtMs) return@withLock
+        when (gate.onAuthRequired(profile, fromCurrentClient = true, atInitialize = atInitialize)) {
             AuthAction.Ignore -> Unit
             AuthAction.Expire -> {
-                if (!tryRefreshOidc(profile)) expire()
+                if (tryRefreshOidcLocked(profile)) {
+                    lastReauthSucceededAtMs = System.currentTimeMillis()
+                } else {
+                    expire()
+                }
             }
             AuthAction.Reinitialize -> {
                 log("conn", "daemon asked to revalidate the OIDC sign-in; re-initializing with the same token")
-                if (!revalidateInPlace() && gate.canConnect(profile)) reconnectQuietly()
+                if (revalidateInPlace()) {
+                    lastReauthSucceededAtMs = System.currentTimeMillis()
+                } else if (tryRefreshOidcLocked(profile)) {
+                    lastReauthSucceededAtMs = System.currentTimeMillis()
+                } else if (gate.canConnect(profile)) {
+                    reconnectQuietly()
+                } else {
+                    expire()
+                }
             }
         }
     }
 
     /**
      * Attempts a silent device-bound `auth/refresh` on the live mTLS socket.
-     * Returns true when a fresh access token was obtained, stored, and applied.
+     * Caller must hold [reauthLock]. Returns true when a fresh access token was obtained, stored, and applied.
      */
-    private suspend fun tryRefreshOidc(profile: DaemonProfile): Boolean = refreshLock.withLock {
-        if (!profile.isOidc || refreshUnavailable) return@withLock false
-        val c = _client.value ?: return@withLock false
-        val provider = profile.authProvider ?: return@withLock false
+    private suspend fun tryRefreshOidcLocked(profile: DaemonProfile): Boolean {
+        if (!profile.isOidc || refreshUnavailable) return false
+        val c = _client.value ?: return false
+        val provider = profile.authProvider
         val result = runCatching { c.refreshOidc(provider) }.getOrElse { t ->
             if (t is pt.tiago.zerodroid.rpc.RpcException) {
                 val code = t.error.code
@@ -321,13 +358,33 @@ object ZeroDroidConnection {
                 }
             }
             log("conn", "OIDC auth/refresh failed: ${t.javaClass.simpleName}: ${t.message}")
-            return@withLock false
+            return false
         }
         val now = System.currentTimeMillis() / 1000
         val token = OidcToken(result.accessToken, now, result.expiresIn?.let { now + it })
         onReauthenticated(token, newCert = null, gatewayCertSha256 = null)
         log("conn", "OIDC sign-in refreshed silently via auth/refresh")
-        true
+        return true
+    }
+
+    /** Persists a token obtained by `RpcClient` via pre-`initialize` `auth/refresh` on a fresh socket. */
+    private suspend fun applyPreInitRefresh(result: pt.tiago.zerodroid.rpc.proto.OidcRefreshResult) {
+        val current = (_phase.value as? AppPhase.Paired)?.profile ?: return
+        val now = System.currentTimeMillis() / 1000
+        val updated = current.copy(
+            tokenObtainedAt = now,
+            tokenExpiresAt = result.expiresIn?.let { now + it },
+        )
+        store.save(updated)
+        vault.store(result.accessToken)
+        gate.onRenewed()
+        refreshUnavailable = false
+        lastReauthSucceededAtMs = System.currentTimeMillis()
+        currentToken = result.accessToken
+        _phase.value = AppPhase.Paired(updated)
+        _signIn.value = gate.status(updated)
+        scheduleExpiry(updated)
+        log("conn", "OIDC sign-in refreshed silently before initialize")
     }
 
     private fun expire() {
@@ -380,7 +437,7 @@ object ZeroDroidConnection {
             startLock.withLock {
                 val profile = (_phase.value as? AppPhase.Paired)?.profile ?: return@withLock
                 if (_client.value != null) return@withLock
-                if (!gate.canConnect(profile)) {
+                if (!gate.canConnect(profile) && (!profile.isOidc || refreshUnavailable)) {
                     _signIn.value = SignInStatus.Expired
                     _state.value = ConnState.AuthFailed(EXPIRED_MESSAGE)
                     return@withLock
@@ -444,7 +501,28 @@ object ZeroDroidConnection {
                 }
             },
             authProvider = { profile.authProvider.takeIf { profile.isOidc } },
-            onAuthRequired = { _, atInitialize -> if (!probe && profile.isOidc) scope.launch { onRefused(self, atInitialize) } },
+            shouldRefreshBeforeInit = {
+                if (probe || !profile.isOidc || refreshUnavailable) false
+                else {
+                    val latest = (_phase.value as? AppPhase.Paired)?.profile ?: profile
+                    gate.status(latest) == SignInStatus.Expired
+                }
+            },
+            onPreInitRefreshed = { res ->
+                if (!probe) applyPreInitRefresh(res)
+            },
+            onPreInitRefreshDenied = { err ->
+                if (!probe) {
+                    refreshUnavailable = true
+                    log("conn", "pre-init OIDC auth/refresh refused (${err.code}): ${err.message}")
+                }
+            },
+            onAuthRequired = { _, atInitialize ->
+                if (!probe && profile.isOidc) {
+                    val failedAtMs = System.currentTimeMillis()
+                    scope.launch { onRefused(self, atInitialize, failedAtMs) }
+                }
+            },
         ).also { self = it }
     }
 
@@ -573,6 +651,7 @@ object ZeroDroidConnection {
         expiryJob?.cancel()
         gate.onRenewed()
         refreshUnavailable = false
+        lastReauthSucceededAtMs = 0L
         _signIn.value = SignInStatus.NotOidc
         currentToken = null
         runCatching { store.profiles.first().forEach { store.remove(it.id) } }

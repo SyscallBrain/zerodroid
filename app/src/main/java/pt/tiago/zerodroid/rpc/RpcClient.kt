@@ -84,6 +84,12 @@ open class RpcClient(
     private val onIdentity: (ClientIdentity) -> Unit = {},
     private val backoff: Backoff = Backoff(),
     private val authProvider: () -> String? = { null },
+    /** When true on `onOpen`, runs `auth/refresh` over mTLS before sending `initialize`. */
+    private val shouldRefreshBeforeInit: () -> Boolean = { false },
+    /** Called when a pre-`initialize` `auth/refresh` succeeds so the owner can persist and expose the fresh token. */
+    private val onPreInitRefreshed: suspend (OidcRefreshResult) -> Unit = {},
+    /** Called when a pre-`initialize` `auth/refresh` is definitively refused by the daemon. */
+    private val onPreInitRefreshDenied: (RpcError) -> Unit = {},
     /** Fires with the daemon's message whenever any response carries AUTH_REQUIRED, including `initialize`. */
     /** `atInitialize` tells a refused handshake apart from a refused request on an open connection. */
     private val onAuthRequired: (message: String, atInitialize: Boolean) -> Unit = { _, _ -> },
@@ -172,7 +178,33 @@ open class RpcClient(
         val real = transport.open(url, object : WsListener {
             override fun onOpen() {
                 if (gen != generation.get()) return
-                sendInitialize(buffered)
+                val provider = authProvider()
+                if (provider != null && shouldRefreshBeforeInit()) {
+                    scope.launch {
+                        val refreshed = runCatching { refreshOidc(provider) }
+                        if (gen != generation.get() || !running) return@launch
+                        refreshed.onSuccess { res ->
+                            onPreInitRefreshed(res)
+                            if (gen == generation.get() && running) sendInitialize(buffered)
+                        }.onFailure { t ->
+                            if (t is RpcException && (
+                                    t.error.code == RpcCodes.METHOD_NOT_FOUND ||
+                                        t.error.code == RpcCodes.FORBIDDEN ||
+                                        t.error.code == RpcCodes.AUTH_REQUIRED
+                                    )
+                            ) {
+                                onPreInitRefreshDenied(t.error)
+                                if (gen == generation.get() && running) sendInitialize(buffered)
+                            } else {
+                                // Transient failure (socket closed / timeout): let backoff reconnect and retry.
+                                handle?.close(1001, "pre-init refresh failed")
+                                disconnected(gen, t.message ?: t.javaClass.simpleName)
+                            }
+                        }
+                    }
+                } else {
+                    sendInitialize(buffered)
+                }
             }
 
             override fun onText(text: String) {
