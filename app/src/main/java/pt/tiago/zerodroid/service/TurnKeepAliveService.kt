@@ -14,7 +14,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import pt.tiago.zerodroid.CrashLog
 import pt.tiago.zerodroid.data.ZeroDroidConnection
@@ -45,6 +47,12 @@ class TurnKeepAliveService : Service() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0,
         )
         acquireWakeLock()
+        scope.launch {
+            while (isActive) {
+                delay(WAKE_LOCK_RENEW_MS)
+                acquireWakeLock()
+            }
+        }
         scope.launch {
             combine(
                 ZeroDroidConnection.chats.running,
@@ -105,8 +113,9 @@ class TurnKeepAliveService : Service() {
     }
 
     companion object {
-        // Matches Android 15+'s dataSync foreground-service timeout ceiling.
+        // Matches Android 15+'s dataSync foreground-service timeout ceiling; renewed every 5h on API 29-34.
         private const val WAKE_LOCK_TIMEOUT_MS = 6 * 60 * 60 * 1000L
+        private const val WAKE_LOCK_RENEW_MS = 5 * 60 * 60 * 1000L
 
         fun start(context: Context) {
             runCatching { ContextCompat.startForegroundService(context, Intent(context, TurnKeepAliveService::class.java)) }

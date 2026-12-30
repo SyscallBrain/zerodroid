@@ -432,4 +432,27 @@ class RpcClientTest {
         assertTrue(client.state.first() is ConnState.Ready)
         client.stop()
     }
+
+    @Test
+    fun preInitRefreshPersistFailureEntersBackoffInsteadOfCrashing() = runTest(UnconfinedTestDispatcher()) {
+        val transport = FakeTransport()
+        val client = RpcClient(
+            transport = transport,
+            url = "wss://x/",
+            token = { "expired-token" },
+            scope = this,
+            authProvider = { "oidc.corp" },
+            shouldRefreshBeforeInit = { true },
+            onPreInitRefreshed = { throw java.io.IOException("vault write failed") },
+        )
+        client.start()
+
+        val first = ZdJson.parseToJsonElement(transport.sent[0]).jsonObject
+        assertEquals("auth/refresh", first["method"]!!.jsonPrimitive.content)
+        transport.reply(first["id"]!!.jsonPrimitive.content.toLong(), """{"access_token":"fresh-token","expires_in":180}""")
+        advanceTimeBy(1)
+
+        assertTrue(client.state.first() is ConnState.Backoff)
+        client.stop()
+    }
 }

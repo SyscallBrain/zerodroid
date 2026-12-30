@@ -184,8 +184,14 @@ open class RpcClient(
                         val refreshed = runCatching { refreshOidc(provider) }
                         if (gen != generation.get() || !running) return@launch
                         refreshed.onSuccess { res ->
-                            onPreInitRefreshed(res)
-                            if (gen == generation.get() && running) sendInitialize(buffered)
+                            val persisted = runCatching { onPreInitRefreshed(res) }
+                            if (gen != generation.get() || !running) return@launch
+                            persisted.onSuccess {
+                                sendInitialize(buffered)
+                            }.onFailure { t ->
+                                handle?.close(1001, "pre-init refresh persist failed")
+                                disconnected(gen, t.message ?: t.javaClass.simpleName)
+                            }
                         }.onFailure { t ->
                             if (t is RpcException && (
                                     t.error.code == RpcCodes.METHOD_NOT_FOUND ||
