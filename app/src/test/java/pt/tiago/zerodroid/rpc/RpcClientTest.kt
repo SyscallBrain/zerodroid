@@ -455,4 +455,25 @@ class RpcClientTest {
         assertTrue(client.state.first() is ConnState.Backoff)
         client.stop()
     }
+
+    @Test
+    fun malformedRefreshResponseDoesNotLeakAccessToken() = runTest(UnconfinedTestDispatcher()) {
+        val transport = FakeTransport()
+        val client = RpcClient(transport, "wss://x/", { "tok" }, this)
+        client.start()
+
+        var thrown: Throwable? = null
+        launch {
+            thrown = runCatching { client.refreshOidc("oidc.corp") }.exceptionOrNull()
+        }
+        val frame = ZdJson.parseToJsonElement(transport.sent.last()).jsonObject
+        val id = frame["id"]!!.jsonPrimitive.content.toLong()
+        transport.reply(id, """{"access_token":"secret-leaked-token","expires_in":"not-a-number"}""")
+        advanceTimeBy(1)
+
+        assertTrue(thrown is IllegalStateException)
+        assertFalse("error message must not leak token", thrown!!.message.orEmpty().contains("secret-leaked-token"))
+        assertEquals(null, thrown!!.cause)
+        client.stop()
+    }
 }

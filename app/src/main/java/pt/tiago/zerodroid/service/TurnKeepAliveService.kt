@@ -98,7 +98,11 @@ class TurnKeepAliveService : Service() {
                 setReferenceCounted(false)
                 acquire(WAKE_LOCK_TIMEOUT_MS)
             }
+            val previous = wakeLock
             wakeLock = wl
+            if (previous != null && previous.isHeld) {
+                runCatching { previous.release() }
+            }
         }.onFailure { t ->
             runCatching { CrashLog.record(this, "fgs", "wake lock acquire failed: ${t.javaClass.simpleName}: ${t.message}") }
         }

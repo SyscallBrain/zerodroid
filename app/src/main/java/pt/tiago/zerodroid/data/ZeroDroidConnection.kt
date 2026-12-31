@@ -259,8 +259,10 @@ object ZeroDroidConnection {
                 issuedAt = now, notAfter = newCert.notAfter,
             )
         }
-        store.save(updated)
+        // Store the token before the profile metadata so a vault write failure cannot leave
+        // updated expiry timestamps paired with an older token on disk.
         vault.store(token.accessToken)
+        store.save(updated)
         // A new certificate may come with a new CA chain: keep the identity under the new key.
         identity?.let { id -> if (updated.daemonKey() != current.daemonKey()) runCatching { vault.storeIdentity(updated.daemonKey(), TuiIdentity(id.tuiId, id.tuiSig)) } }
         // Same for the canvases saved from this daemon (queued before the bind the new phase triggers).
@@ -401,7 +403,14 @@ object ZeroDroidConnection {
         }
         val now = System.currentTimeMillis() / 1000
         val token = OidcToken(result.accessToken, now, result.expiresIn?.let { now + it })
-        onReauthenticatedLocked(expectedEpoch, token, newCert = null, gatewayCertSha256 = null)
+        try {
+            onReauthenticatedLocked(expectedEpoch, token, newCert = null, gatewayCertSha256 = null)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (t: Exception) {
+            log("conn", "OIDC auth/refresh apply failed: ${t.javaClass.simpleName}: ${t.message}")
+            return false
+        }
         log("conn", "OIDC sign-in refreshed silently via auth/refresh")
         return true
     }
@@ -415,11 +424,10 @@ object ZeroDroidConnection {
             tokenObtainedAt = now,
             tokenExpiresAt = result.expiresIn?.let { now + it },
         )
-        store.save(updated)
         vault.store(result.accessToken)
+        store.save(updated)
         gate.onRenewed()
         refreshUnavailable = false
-        forcePreInitRefresh = false
         lastReauthSucceededAtMs = System.currentTimeMillis()
         currentToken = result.accessToken
         _phase.value = AppPhase.Paired(updated)
@@ -598,6 +606,7 @@ object ZeroDroidConnection {
                         chats.onReconnected()
                         if (::config.isInitialized) config.refreshOutcomes()
                         wasReady = true
+                        forcePreInitRefresh = false
                         maybeRenew(c, profile)
                     }
                     is ConnState.Backoff, is ConnState.AuthFailed -> {

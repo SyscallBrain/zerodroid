@@ -398,13 +398,18 @@ open class RpcClient(
      * Admitted by the client certificate, so it works before or after `initialize`.
      */
     suspend fun refreshOidc(authProvider: String, timeoutMs: Long = 20_000): OidcRefreshResult {
-        val result = callAuthMethod(
-            "auth/refresh",
-            OidcDeviceAuthParams(authProvider),
-            OidcDeviceAuthParams.serializer(),
-            OidcRefreshResult.serializer(),
-            timeoutMs,
-        )
+        val result = try {
+            callAuthMethod(
+                "auth/refresh",
+                OidcDeviceAuthParams(authProvider),
+                OidcDeviceAuthParams.serializer(),
+                OidcRefreshResult.serializer(),
+                timeoutMs,
+            )
+        } catch (_: kotlinx.serialization.SerializationException) {
+            // The decoding message can quote the response body, which holds the access token.
+            throw IllegalStateException("The daemon returned an invalid auth/refresh response.")
+        }
         require(result.accessToken.isNotBlank()) { "The daemon returned an empty access token." }
         return result
     }
