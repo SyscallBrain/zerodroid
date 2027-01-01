@@ -625,15 +625,21 @@ object ZeroDroidConnection {
         }
     }
 
-    private suspend fun maybeRenew(c: RpcClient, profile: DaemonProfile) {
+    private suspend fun maybeRenew(c: RpcClient, fallbackProfile: DaemonProfile) {
+        val epoch = pairingEpoch.get()
+        val current = (_phase.value as? AppPhase.Paired)?.profile ?: fallbackProfile
         val now = System.currentTimeMillis() / 1000
-        if (!renewalDue(profile.issuedAt, profile.notAfter, now)) return
+        if (!renewalDue(current.issuedAt, current.notAfter, now)) return
         runCatching {
             val csr = buildCsrPem(KeystoreIdentity().getOrCreate())
             val r = c.request<Map<String, String>, EnrollResponse>("cert/renew", mapOf("csr_pem" to csr))
-            val renewed = profile.copy(certPem = r.certPem, issuedAt = now, notAfter = r.notAfter)
-            store.save(renewed)
-            _phase.value = AppPhase.Paired(renewed)
+            reauthLock.withLock {
+                if (pairingEpoch.get() != epoch) return@withLock
+                val latest = (_phase.value as? AppPhase.Paired)?.profile ?: return@withLock
+                val renewed = latest.copy(certPem = r.certPem, issuedAt = now, notAfter = r.notAfter)
+                store.save(renewed)
+                _phase.value = AppPhase.Paired(renewed)
+            }
         }.onFailure { log("renew", "certificate renewal skipped: ${it.message}") }
     }
 
