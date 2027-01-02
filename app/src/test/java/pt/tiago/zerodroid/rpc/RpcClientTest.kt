@@ -347,4 +347,133 @@ class RpcClientTest {
         assertEquals(0, rejected)
         client.stop()
     }
+
+    @Test
+    fun refreshOidcWorksPreInitAndDoesNotTriggerOnAuthRequired() = runTest(UnconfinedTestDispatcher()) {
+        val transport = FakeTransport()
+        val refusals = mutableListOf<String>()
+        val client = RpcClient(
+            transport, "wss://x/", { "tok" }, this,
+            onAuthRequired = { message, _ -> refusals += message },
+        )
+        client.start()
+
+        var refreshedToken: String? = null
+        launch { refreshedToken = client.refreshOidc("oidc.corp").accessToken }
+        val refreshFrame = ZdJson.parseToJsonElement(transport.sent.last()).jsonObject
+        assertEquals("auth/refresh", refreshFrame["method"]!!.jsonPrimitive.content)
+        assertEquals("oidc.corp", refreshFrame["params"]!!.jsonObject["auth_provider"]!!.jsonPrimitive.content)
+        val refreshId = refreshFrame["id"]!!.jsonPrimitive.content.toLong()
+        transport.reply(refreshId, """{"access_token":"fresh-token","expires_in":1800}""")
+        advanceTimeBy(1)
+        assertEquals("fresh-token", refreshedToken)
+
+        var failed = false
+        launch {
+            try {
+                client.refreshOidc("oidc.corp")
+            } catch (e: RpcException) {
+                failed = e.error.code == RpcCodes.AUTH_REQUIRED
+            }
+        }
+        val secondId = ZdJson.parseToJsonElement(transport.sent.last()).jsonObject["id"]!!.jsonPrimitive.content.toLong()
+        transport.error(secondId, RpcCodes.AUTH_REQUIRED, "refresh grant revoked")
+        advanceTimeBy(1)
+        assertTrue(failed)
+        assertTrue("onAuthRequired must not fire for auth/refresh", refusals.isEmpty())
+        client.stop()
+    }
+
+    @Test
+    fun signOutOidcSendsAuthProvider() = runTest(UnconfinedTestDispatcher()) {
+        val transport = FakeTransport()
+        val client = RpcClient(transport, "wss://x/", { "tok" }, this)
+        client.start()
+        var done = false
+        launch {
+            client.signOutOidc("oidc.corp")
+            done = true
+        }
+        val frame = ZdJson.parseToJsonElement(transport.sent.last()).jsonObject
+        assertEquals("auth/sign_out", frame["method"]!!.jsonPrimitive.content)
+        assertEquals("oidc.corp", frame["params"]!!.jsonObject["auth_provider"]!!.jsonPrimitive.content)
+        val id = frame["id"]!!.jsonPrimitive.content.toLong()
+        transport.reply(id, "{}")
+        advanceTimeBy(1)
+        assertTrue(done)
+        client.stop()
+    }
+
+    @Test
+    fun preInitRefreshRunsBeforeInitializeAndUsesFreshToken() = runTest(UnconfinedTestDispatcher()) {
+        val transport = FakeTransport()
+        var currentToken = "expired-token"
+        val client = RpcClient(
+            transport = transport,
+            url = "wss://x/",
+            token = { currentToken },
+            scope = this,
+            authProvider = { "oidc.corp" },
+            shouldRefreshBeforeInit = { currentToken == "expired-token" },
+            onPreInitRefreshed = { res -> currentToken = res.accessToken },
+        )
+        client.start()
+
+        val first = ZdJson.parseToJsonElement(transport.sent[0]).jsonObject
+        assertEquals("auth/refresh", first["method"]!!.jsonPrimitive.content)
+        assertEquals("oidc.corp", first["params"]!!.jsonObject["auth_provider"]!!.jsonPrimitive.content)
+        transport.reply(first["id"]!!.jsonPrimitive.content.toLong(), """{"access_token":"fresh-token","expires_in":180}""")
+        advanceTimeBy(1)
+
+        val second = ZdJson.parseToJsonElement(transport.sent[1]).jsonObject
+        assertEquals("initialize", second["method"]!!.jsonPrimitive.content)
+        assertEquals("fresh-token", second["params"]!!.jsonObject["auth_token"]!!.jsonPrimitive.content)
+        transport.listener!!.onText(initReply(second["id"]!!.jsonPrimitive.content.toLong()))
+        assertTrue(client.state.first() is ConnState.Ready)
+        client.stop()
+    }
+
+    @Test
+    fun preInitRefreshPersistFailureEntersBackoffInsteadOfCrashing() = runTest(UnconfinedTestDispatcher()) {
+        val transport = FakeTransport()
+        val client = RpcClient(
+            transport = transport,
+            url = "wss://x/",
+            token = { "expired-token" },
+            scope = this,
+            authProvider = { "oidc.corp" },
+            shouldRefreshBeforeInit = { true },
+            onPreInitRefreshed = { throw java.io.IOException("vault write failed") },
+        )
+        client.start()
+
+        val first = ZdJson.parseToJsonElement(transport.sent[0]).jsonObject
+        assertEquals("auth/refresh", first["method"]!!.jsonPrimitive.content)
+        transport.reply(first["id"]!!.jsonPrimitive.content.toLong(), """{"access_token":"fresh-token","expires_in":180}""")
+        advanceTimeBy(1)
+
+        assertTrue(client.state.first() is ConnState.Backoff)
+        client.stop()
+    }
+
+    @Test
+    fun malformedRefreshResponseDoesNotLeakAccessToken() = runTest(UnconfinedTestDispatcher()) {
+        val transport = FakeTransport()
+        val client = RpcClient(transport, "wss://x/", { "tok" }, this)
+        client.start()
+
+        var thrown: Throwable? = null
+        launch {
+            thrown = runCatching { client.refreshOidc("oidc.corp") }.exceptionOrNull()
+        }
+        val frame = ZdJson.parseToJsonElement(transport.sent.last()).jsonObject
+        val id = frame["id"]!!.jsonPrimitive.content.toLong()
+        transport.reply(id, """{"access_token":"secret-leaked-token","expires_in":"not-a-number"}""")
+        advanceTimeBy(1)
+
+        assertTrue(thrown is IllegalStateException)
+        assertFalse("error message must not leak token", thrown!!.message.orEmpty().contains("secret-leaked-token"))
+        assertEquals(null, thrown!!.cause)
+        client.stop()
+    }
 }

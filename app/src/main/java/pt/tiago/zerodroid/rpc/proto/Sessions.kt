@@ -104,6 +104,7 @@ data class MessageEntry(
     @SerialName("tool_input") val toolInput: JsonElement? = null,
     @SerialName("tool_name") val toolName: String? = null,
     @SerialName("tool_output") val toolOutput: String? = null,
+    @SerialName("created_at") val createdAt: String? = null,
 )
 
 // Source: SessionMessagesResult — docs/book/src/architecture/zeroclaw-rpc.openrpc.json
@@ -158,6 +159,14 @@ data class SessionSteerParams(
 // Source: SessionIdParams — crates/zeroclaw-runtime/src/rpc/types.rs
 @Serializable
 data class SessionIdParams(@SerialName("session_id") val sessionId: String)
+
+// Source: SessionReloadContextResult — crates/zeroclaw-rpc-proto/src/types.rs
+@Serializable
+data class SessionReloadContextResult(
+    @SerialName("session_id") val sessionId: String,
+    val live: Boolean,
+    val changed: Boolean,
+)
 
 // Source: SessionOverrides — docs/book/src/architecture/zeroclaw-rpc.openrpc.json
 @Serializable

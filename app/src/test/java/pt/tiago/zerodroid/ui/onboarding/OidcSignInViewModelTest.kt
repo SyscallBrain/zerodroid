@@ -275,6 +275,47 @@ class OidcSignInViewModelTest {
     }
 
     @Test
+    fun fallsBackTo443WhenDefaultGatewayPortFails() = runTest(UnconfinedTestDispatcher()) {
+        val probed = mutableListOf<String>()
+        val http = object : OidcHttp by FakeHttp() {
+            override suspend fun probe(gw: GatewaySpec): GatewayProbe {
+                probed.add(gw.url)
+                if (gw.url.endsWith(":42617")) throw java.net.ConnectException("Connection refused")
+                return GatewayProbe.Trusted(listOf("corp"))
+            }
+        }
+        val rec = Recorder()
+        val vm = OidcSignInViewModel(
+            OidcMode.Onboard, OidcLoginClient(http, { "csr" }, { now }, {}, { "v" }), http,
+            { _, _ -> Result.success(Unit) }, { p, t -> rec.persisted = p to t }, { _, _, _ -> }, { null }, {},
+            scope = this, nowSeconds = { now },
+        )
+        vm.submit("tail.example.ts.net", "corp", null, null)
+        assertEquals(OidcState.Done, vm.state.value)
+        assertEquals(listOf("https://tail.example.ts.net:42617", "https://tail.example.ts.net"), probed)
+        assertEquals("https://tail.example.ts.net", rec.persisted!!.first.gatewayUrl)
+    }
+
+    @Test
+    fun explicit42617GatewayDoesNotFallBackTo443() = runTest(UnconfinedTestDispatcher()) {
+        val probed = mutableListOf<String>()
+        val http = object : OidcHttp by FakeHttp() {
+            override suspend fun probe(gw: GatewaySpec): GatewayProbe {
+                probed.add(gw.url)
+                throw java.net.ConnectException("Connection refused")
+            }
+        }
+        val vm = OidcSignInViewModel(
+            OidcMode.Onboard, OidcLoginClient(http, { "csr" }, { now }, {}, { "v" }), http,
+            { _, _ -> Result.success(Unit) }, { _, _ -> }, { _, _, _ -> }, { null }, {},
+            scope = this, nowSeconds = { now },
+        )
+        vm.submit("tail.example.ts.net", "corp", null, "https://tail.example.ts.net:42617")
+        assertTrue(vm.state.value is OidcState.Failed)
+        assertEquals(listOf("https://tail.example.ts.net:42617"), probed)
+    }
+
+    @Test
     fun closingTheViewModelStopsAGrantInFlight() = runTest(UnconfinedTestDispatcher()) {
         val http = FakeHttp().apply { pollGate = CompletableDeferred() }
         val rec = Recorder()

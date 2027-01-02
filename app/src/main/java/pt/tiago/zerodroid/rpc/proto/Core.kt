@@ -72,3 +72,22 @@ data class StatusResult(
     @SerialName("active_sessions") val activeSessions: Int,
     @SerialName("session_ids") val sessionIds: List<String>,
 )
+
+// Source: OidcDeviceAuthParams — crates/zeroclaw-rpc-proto/src/types.rs
+@Serializable
+data class OidcDeviceAuthParams(
+    @SerialName("auth_provider") val authProvider: String,
+)
+
+// Source: OidcRefreshResult — crates/zeroclaw-rpc-proto/src/types.rs
+@Serializable
+data class OidcRefreshResult(
+    @SerialName("access_token") val accessToken: String,
+    @SerialName("expires_in") val expiresIn: Long? = null,
+) {
+    override fun toString() = "OidcRefreshResult(accessToken=***, expiresIn=$expiresIn)"
+}
+
+// Source: OidcSignOutResult — crates/zeroclaw-rpc-proto/src/types.rs
+@Serializable
+class OidcSignOutResult

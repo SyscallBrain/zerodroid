@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Synced RPC protocol types and client helpers with ZeroClaw:
+  - Device-bound OIDC `auth/refresh` (silent renewal before expiry or on
+    `AUTH_REQUIRED`) and best-effort `auth/sign_out` on unpair.
+  - `session/reload_context` helper (`ChatSession.reloadContext()` and
+    `SessionReloadContextResult`).
+  - `delegate_activity` `session/update` event decoding and routing.
+  - Optional `created_at` timestamp field on `MessageEntry`.
+
 ## [0.9.8] - 2026-11-26
 
 ### Added

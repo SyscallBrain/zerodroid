@@ -22,6 +22,7 @@ import pt.tiago.zerodroid.rpc.proto.SessionMessagesParams
 import pt.tiago.zerodroid.rpc.proto.SessionMessagesResult
 import pt.tiago.zerodroid.rpc.proto.SessionNewParams
 import pt.tiago.zerodroid.rpc.proto.SessionPromptParams
+import pt.tiago.zerodroid.rpc.proto.SessionReloadContextResult
 import pt.tiago.zerodroid.rpc.proto.SessionRenameParams
 import pt.tiago.zerodroid.rpc.proto.SessionStateResult
 import pt.tiago.zerodroid.rpc.proto.SessionSteerParams
@@ -268,6 +269,14 @@ class ChatSession(
         }
     }
 
+    /** Re-reads personality files (`AGENTS.md`, `SOUL.md`, ...) for this live session. */
+    suspend fun reloadContext(): Result<SessionReloadContextResult> = runCatching {
+        ZdJson.decodeFromJsonElement(
+            SessionReloadContextResult.serializer(),
+            withOwnership { rpc.callWith("session/reload_context", SessionIdParams(sessionId)) },
+        )
+    }
+
     /** Re-attaches the session to this connection when the daemon says it lost track of it. */
     private suspend fun withOwnership(block: suspend () -> JsonElement): JsonElement = try {
         block()
@@ -385,6 +394,7 @@ fun sessionIdOf(e: SessionUpdate): String? = when (e) {
     is SessionUpdate.ApprovalRequest -> e.sessionId
     is SessionUpdate.ContextUsage -> e.sessionId
     is SessionUpdate.Plan -> e.sessionId
+    is SessionUpdate.DelegateActivity -> e.sessionId
     is SessionUpdate.TurnComplete -> e.sessionId
     is SessionUpdate.BudgetWarning -> e.sessionId
     is SessionUpdate.HistoryTrimmed -> e.sessionId

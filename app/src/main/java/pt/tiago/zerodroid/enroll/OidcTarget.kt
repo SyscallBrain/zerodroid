@@ -62,6 +62,14 @@ fun parseOidcTarget(
 
 private fun hostForUrl(h: String) = if (h.contains(':') && !h.startsWith("[")) "[$h]" else h
 
+/** Returns `https://<host>` (port 443) when [gatewayUrl] uses the default port 42617. */
+internal fun gateway443Fallback(gatewayUrl: String): String? {
+    val uri = runCatching { URI(gatewayUrl) }.getOrNull() ?: return null
+    if (!uri.scheme.equals("https", ignoreCase = true) || uri.port != DEFAULT_GATEWAY_PORT) return null
+    val path = uri.rawPath?.takeIf { it.isNotEmpty() }
+    return URI("https", null, uri.host, -1, path, null, null).toString().trimEnd('/')
+}
+
 private fun parseHost(raw: String): URI {
     val h = raw.trim()
     if (h.isEmpty() || h.any { it.isWhitespace() || it in "/@?#" }) {

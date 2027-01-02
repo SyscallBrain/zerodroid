@@ -24,6 +24,7 @@ import pt.tiago.zerodroid.enroll.OidcLoginClient
 import pt.tiago.zerodroid.enroll.OidcTarget
 import pt.tiago.zerodroid.enroll.OidcTargetException
 import pt.tiago.zerodroid.enroll.OidcToken
+import pt.tiago.zerodroid.enroll.gateway443Fallback
 import pt.tiago.zerodroid.enroll.parseOidcTarget
 import java.net.ConnectException
 import java.net.SocketTimeoutException
@@ -90,6 +91,7 @@ class OidcSignInViewModel(
 
     private var target: OidcTarget? = null
     private var gateway: GatewaySpec? = null
+    private var fallbackGateway: String? = null
     private var job: Job? = null
     @Volatile private var closed = false
 
@@ -108,6 +110,7 @@ class OidcSignInViewModel(
         }
         target = t
         gateway = GatewaySpec(t.gatewayUrl, null)
+        fallbackGateway = if (gatewayUrl.isNullOrBlank()) gateway443Fallback(t.gatewayUrl) else null
         checkGateway()
     }
 
@@ -117,6 +120,7 @@ class OidcSignInViewModel(
         val alias = p.oidcAlias ?: p.authProvider.removePrefix("oidc.")
         target = OidcTarget(alias, p.authProvider, p.connectUrl(), p.host, p.wssPort, p.gatewayUrl ?: "https://${p.host}:42617")
         gateway = GatewaySpec(target!!.gatewayUrl, p.gatewayCertSha256)
+        fallbackGateway = if (p.gatewayUrl == null) gateway443Fallback(target!!.gatewayUrl) else null
         checkGateway()
     }
 
@@ -141,20 +145,38 @@ class OidcSignInViewModel(
     }
 
     private fun checkGateway() {
-        val t = target ?: return
-        val gw = gateway ?: return
+        val initialTarget = target ?: return
+        val initialGw = gateway ?: return
         _state.value = OidcState.CheckingGateway
         if (closed) return
         job = scope.launch {
+            var t = initialTarget
+            var gw = initialGw
             var keyUsed = false
             try {
-                when (val p = http.probe(gw)) {
+                val probeResult = try {
+                    http.probe(gw)
+                } catch (e: Exception) {
+                    val fb = fallbackGateway
+                    if (fb != null && (e is ConnectException || e is SocketTimeoutException)) {
+                        diagnose("oidc gateway probe failed on ${gw.url} (${e.javaClass.simpleName}); falling back to $fb")
+                        fallbackGateway = null
+                        t = t.copy(gatewayUrl = fb)
+                        gw = GatewaySpec(fb, null)
+                        target = t
+                        gateway = gw
+                        http.probe(gw)
+                    } else {
+                        throw e
+                    }
+                }
+                when (probeResult) {
                     is GatewayProbe.Untrusted -> {
-                        _state.value = OidcState.TrustPrompt(p.host, p.leafSha256)
+                        _state.value = OidcState.TrustPrompt(probeResult.host, probeResult.leafSha256)
                         return@launch
                     }
-                    is GatewayProbe.Trusted -> if (t.alias !in p.providers) {
-                        val available = p.providers.takeIf { it.isNotEmpty() }?.joinToString(", ") ?: "none"
+                    is GatewayProbe.Trusted -> if (t.alias !in probeResult.providers) {
+                        val available = probeResult.providers.takeIf { it.isNotEmpty() }?.joinToString(", ") ?: "none"
                         _state.value = OidcState.Failed("This daemon has no OIDC provider named ${t.alias}. Available: $available.")
                         return@launch
                     }

@@ -4,17 +4,20 @@ import pt.tiago.zerodroid.data.ChatItem
 import pt.tiago.zerodroid.data.ChatState
 import pt.tiago.zerodroid.data.NoticeKind
 
-/** Hold the foreground service while a phone-started turn runs or one of its approvals waits. */
-fun shouldHoldForeground(runningTurns: Set<String>, pendingApprovals: Int): Boolean =
-    runningTurns.isNotEmpty() || pendingApprovals > 0
+/** Hold the foreground service while a phone-started turn runs or one of its approvals or questions waits. */
+fun shouldHoldForeground(runningTurns: Set<String>, pendingApprovals: Int, pendingQuestions: Int = 0): Boolean =
+    runningTurns.isNotEmpty() || pendingApprovals > 0 || pendingQuestions > 0
 
 /**
  * Text for an update of the ongoing notification, or null when nothing is in flight: the
  * service is about to stop, and re-posting then can leave an orphan "Waiting for your
  * approval…" behind once the foreground notification is removed.
  */
-fun ongoingUpdate(runningAgents: List<String>, pendingApprovals: Int): String? =
-    if (runningAgents.isEmpty() && pendingApprovals == 0) null else ongoingText(runningAgents)
+fun ongoingUpdate(runningAgents: List<String>, pendingApprovals: Int, pendingQuestions: Int = 0): String? = when {
+    runningAgents.isNotEmpty() || pendingApprovals > 0 -> ongoingText(runningAgents)
+    pendingQuestions > 0 -> "Waiting for your answer…"
+    else -> null
+}
 
 /** Ongoing-notification text: "researcher is working…", "researcher and coder are working…", "3 agents are working…". */
 fun ongoingText(runningAgents: List<String>): String {

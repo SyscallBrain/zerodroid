@@ -258,7 +258,7 @@ fun reduce(state: ChatState, event: SessionUpdate, now: Long): ChatState = when 
         }
     }
 
-    is SessionUpdate.Plan, is SessionUpdate.Unknown -> state
+    is SessionUpdate.Plan, is SessionUpdate.DelegateActivity, is SessionUpdate.Unknown -> state
 }
 
 /**

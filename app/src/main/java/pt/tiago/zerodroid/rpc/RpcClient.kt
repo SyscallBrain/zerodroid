@@ -22,6 +22,9 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.serializer
 import pt.tiago.zerodroid.rpc.proto.InitializeParams
 import pt.tiago.zerodroid.rpc.proto.InitializeResult
+import pt.tiago.zerodroid.rpc.proto.OidcDeviceAuthParams
+import pt.tiago.zerodroid.rpc.proto.OidcRefreshResult
+import pt.tiago.zerodroid.rpc.proto.OidcSignOutResult
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicLong
@@ -81,6 +84,12 @@ open class RpcClient(
     private val onIdentity: (ClientIdentity) -> Unit = {},
     private val backoff: Backoff = Backoff(),
     private val authProvider: () -> String? = { null },
+    /** When true on `onOpen`, runs `auth/refresh` over mTLS before sending `initialize`. */
+    private val shouldRefreshBeforeInit: () -> Boolean = { false },
+    /** Called when a pre-`initialize` `auth/refresh` succeeds so the owner can persist and expose the fresh token. */
+    private val onPreInitRefreshed: suspend (OidcRefreshResult) -> Unit = {},
+    /** Called when a pre-`initialize` `auth/refresh` is definitively refused by the daemon. */
+    private val onPreInitRefreshDenied: (RpcError) -> Unit = {},
     /** Fires with the daemon's message whenever any response carries AUTH_REQUIRED, including `initialize`. */
     /** `atInitialize` tells a refused handshake apart from a refused request on an open connection. */
     private val onAuthRequired: (message: String, atInitialize: Boolean) -> Unit = { _, _ -> },
@@ -114,6 +123,8 @@ open class RpcClient(
     @Volatile private var initSentIdentity = false
     /** Ids of `initialize` requests sent on an already open socket (token renewal, revalidation). */
     private val reinitIds = ConcurrentHashMap.newKeySet<Long>()
+    /** Ids of certificate-authenticated `auth/refresh` and `auth/sign_out` calls; handled by caller. */
+    private val authMethodIds = ConcurrentHashMap.newKeySet<Long>()
     @Volatile private var running = false
     @Volatile private var failures = 0
     private var retryJob: Job? = null
@@ -167,7 +178,39 @@ open class RpcClient(
         val real = transport.open(url, object : WsListener {
             override fun onOpen() {
                 if (gen != generation.get()) return
-                sendInitialize(buffered)
+                val provider = authProvider()
+                if (provider != null && shouldRefreshBeforeInit()) {
+                    scope.launch {
+                        val refreshed = runCatching { refreshOidc(provider) }
+                        if (gen != generation.get() || !running) return@launch
+                        refreshed.onSuccess { res ->
+                            val persisted = runCatching { onPreInitRefreshed(res) }
+                            if (gen != generation.get() || !running) return@launch
+                            persisted.onSuccess {
+                                sendInitialize(buffered)
+                            }.onFailure { t ->
+                                handle?.close(1001, "pre-init refresh persist failed")
+                                disconnected(gen, t.message ?: t.javaClass.simpleName)
+                            }
+                        }.onFailure { t ->
+                            if (t is RpcException && (
+                                    t.error.code == RpcCodes.METHOD_NOT_FOUND ||
+                                        t.error.code == RpcCodes.FORBIDDEN ||
+                                        t.error.code == RpcCodes.AUTH_REQUIRED
+                                    )
+                            ) {
+                                onPreInitRefreshDenied(t.error)
+                                if (gen == generation.get() && running) sendInitialize(buffered)
+                            } else {
+                                // Transient failure (socket closed / timeout): let backoff reconnect and retry.
+                                handle?.close(1001, "pre-init refresh failed")
+                                disconnected(gen, t.message ?: t.javaClass.simpleName)
+                            }
+                        }
+                    }
+                } else {
+                    sendInitialize(buffered)
+                }
             }
 
             override fun onText(text: String) {
@@ -238,9 +281,10 @@ open class RpcClient(
                     return
                 }
                 val atInitialize = inbound.id == initId || inbound.id in reinitIds
+                val isAuthMethod = inbound.id in authMethodIds
                 // Settle the request first: the callback may stop this client.
                 onFailure(gen, inbound)
-                if (inbound.error.code == RpcCodes.AUTH_REQUIRED) onAuthRequired(inbound.error.message, atInitialize)
+                if (!isAuthMethod && inbound.error.code == RpcCodes.AUTH_REQUIRED) onAuthRequired(inbound.error.message, atInitialize)
             }
         }
     }
@@ -346,6 +390,67 @@ open class RpcClient(
         } finally {
             pending.remove(id)
             reinitIds.remove(id)
+        }
+    }
+
+    /**
+     * Redeems the presenting device's daemon-held OIDC refresh grant over the mTLS socket.
+     * Admitted by the client certificate, so it works before or after `initialize`.
+     */
+    suspend fun refreshOidc(authProvider: String, timeoutMs: Long = 20_000): OidcRefreshResult {
+        val result = try {
+            callAuthMethod(
+                "auth/refresh",
+                OidcDeviceAuthParams(authProvider),
+                OidcDeviceAuthParams.serializer(),
+                OidcRefreshResult.serializer(),
+                timeoutMs,
+            )
+        } catch (_: kotlinx.serialization.SerializationException) {
+            // The decoding message can quote the response body, which holds the access token.
+            throw IllegalStateException("The daemon returned an invalid auth/refresh response.")
+        }
+        require(result.accessToken.isNotBlank()) { "The daemon returned an empty access token." }
+        return result
+    }
+
+    /**
+     * Deletes and revokes the presenting device's daemon-held OIDC refresh grant over mTLS.
+     * Admitted by the client certificate, so it works before or after `initialize`.
+     */
+    suspend fun signOutOidc(authProvider: String, timeoutMs: Long = 20_000): OidcSignOutResult =
+        callAuthMethod(
+            "auth/sign_out",
+            OidcDeviceAuthParams(authProvider),
+            OidcDeviceAuthParams.serializer(),
+            OidcSignOutResult.serializer(),
+            timeoutMs,
+        )
+
+    private suspend fun <P, R> callAuthMethod(
+        method: String,
+        params: P,
+        pSer: KSerializer<P>,
+        rSer: KSerializer<R>,
+        timeoutMs: Long,
+    ): R {
+        val h = handle ?: throw NotConnectedException()
+        val id = nextId.getAndIncrement()
+        val deferred = CompletableDeferred<JsonElement>()
+        pending[id] = deferred
+        authMethodIds.add(id)
+        try {
+            val encoded = ZdJson.encodeToJsonElement(pSer, params)
+            if (!h.send(encodeRequest(id, method, encoded))) throw NotConnectedException()
+            val result = try {
+                withTimeout(timeoutMs) { deferred.await() }
+            } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+                throw TimeoutException("The daemon did not answer $method in time")
+            }
+            return ZdJson.decodeFromJsonElement(rSer, result)
+        } finally {
+            pending.remove(id)
+            authMethodIds.remove(id)
         }
     }
 

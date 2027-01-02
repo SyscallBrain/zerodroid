@@ -65,6 +65,21 @@ sealed interface SessionUpdate {
         val entries: List<JsonElement>,
     ) : SessionUpdate
 
+    /** A foreground delegate's tool call starting or finishing; live only (not in session history). */
+    @Serializable @SerialName("delegate_activity")
+    data class DelegateActivity(
+        @SerialName("session_id") val sessionId: String,
+        @SerialName("parent_tool_call_id") val parentToolCallId: String,
+        val agent: String,
+        val depth: Int,
+        @SerialName("tool_call_id") val toolCallId: String,
+        @SerialName("tool_name") val toolName: String,
+        val phase: String,
+        @SerialName("arguments_summary") val argumentsSummary: String? = null,
+        val success: Boolean? = null,
+        @SerialName("output_preview") val outputPreview: String? = null,
+    ) : SessionUpdate
+
     @Serializable @SerialName("turn_complete")
     data class TurnComplete(
         @SerialName("session_id") val sessionId: String,
@@ -111,6 +126,7 @@ object SessionUpdateSerializer : KSerializer<SessionUpdate> {
             "approval_request" -> read(SessionUpdate.ApprovalRequest.serializer())
             "context_usage" -> read(SessionUpdate.ContextUsage.serializer())
             "plan" -> read(SessionUpdate.Plan.serializer())
+            "delegate_activity" -> read(SessionUpdate.DelegateActivity.serializer())
             "turn_complete" -> read(SessionUpdate.TurnComplete.serializer())
             "budget_warning" -> read(SessionUpdate.BudgetWarning.serializer())
             "history_trimmed" -> read(SessionUpdate.HistoryTrimmed.serializer())
@@ -128,6 +144,7 @@ object SessionUpdateSerializer : KSerializer<SessionUpdate> {
             is SessionUpdate.ApprovalRequest -> encoder.json.encodeToJsonElement(SessionUpdate.ApprovalRequest.serializer(), value)
             is SessionUpdate.ContextUsage -> encoder.json.encodeToJsonElement(SessionUpdate.ContextUsage.serializer(), value)
             is SessionUpdate.Plan -> encoder.json.encodeToJsonElement(SessionUpdate.Plan.serializer(), value)
+            is SessionUpdate.DelegateActivity -> encoder.json.encodeToJsonElement(SessionUpdate.DelegateActivity.serializer(), value)
             is SessionUpdate.TurnComplete -> encoder.json.encodeToJsonElement(SessionUpdate.TurnComplete.serializer(), value)
             is SessionUpdate.BudgetWarning -> encoder.json.encodeToJsonElement(SessionUpdate.BudgetWarning.serializer(), value)
             is SessionUpdate.HistoryTrimmed -> encoder.json.encodeToJsonElement(SessionUpdate.HistoryTrimmed.serializer(), value)
